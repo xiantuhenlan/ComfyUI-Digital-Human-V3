@@ -11,7 +11,7 @@ from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
 from comfy_extras.nodes_lt import LTXVConcatAVLatent, LTXVSeparateAVLatent
 from comfy_extras.nodes_lt_audio import LTXVAudioVAEEncode
 
-from .storage import project_dir, read_state, save_state, reference_records
+from .storage import STATE_LOCK, project_dir, read_state, save_state, reference_records
 from .execution_progress import ExecutionProgress, ProgressProxy
 
 
@@ -242,6 +242,22 @@ MODEL_ADAPTERS = {
 }
 
 
+def queued_segment(state, index, graph=None, node_id=None):
+    segments = state.get("segments") or []
+    index = int(index)
+    if not 0 <= index < len(segments):
+        raise ValueError("分镜不存在或已被删除，请刷新项目后重新提交。")
+    segment = segments[index]
+    spec = (graph or {}).get(str(node_id)) or {}
+    shot = (spec.get("_meta") or {}).get("xiantu_dhv3_shot")
+    if shot is not None:
+        if (not shot.get("id") or str(segment.get("id")) != str(shot["id"])
+                or float(segment.get("start", 0)) != float(shot["start"])
+                or float(segment.get("end", 0)) != float(shot["end"])):
+            raise ValueError("排队后分镜或时间范围已改变，本次未改用其他镜头，请重新提交。")
+    return index, segment
+
+
 class XiantuDigitalHumanStudioV3:
     @classmethod
     def INPUT_TYPES(cls):
@@ -257,6 +273,7 @@ class XiantuDigitalHumanStudioV3:
                 for adapter in MODEL_ADAPTERS.values()
                 for name, spec in adapter["inputs"].items()
             },
+            "hidden": {"dh3_prompt": "PROMPT", "dh3_unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = tuple(item[1] for adapter in MODEL_ADAPTERS.values() for item in adapter["outputs"])
@@ -273,17 +290,13 @@ class XiantuDigitalHumanStudioV3:
         except Exception:
             return float("nan")
 
-    def process(self, project_id, segment_index=0, H3_CLIP=None, H3_VIDEO_VAE=None, H3_AUDIO_VAE=None, **_model_inputs):
+    def process(self, project_id, segment_index=0, H3_CLIP=None, H3_VIDEO_VAE=None, H3_AUDIO_VAE=None, dh3_prompt=None, dh3_unique_id=None, **_model_inputs):
         progress = ExecutionProgress(project_id, segment_index)
         progress("读取分镜与检查素材")
         if not str(project_id).strip():
             raise ValueError("请先点击‘打开数字人工作台’，上传音频并设置当前分镜。")
         state = read_state(project_id)
-        segments = state.get("segments") or []
-        if not segments:
-            raise ValueError("工作台中还没有分镜。")
-        index = max(0, min(int(segment_index), len(segments) - 1))
-        segment = segments[index]
+        index, segment = queued_segment(state, segment_index, dh3_prompt, dh3_unique_id)
         progress.segment_index = index
         refs = list(reference_records(state, segment))
         if not refs:
@@ -316,23 +329,19 @@ class XiantuDigitalHumanStudioV3:
         skill = str(settings.get("skill") or "auto")
         performance_mode = str(settings.get("performance_mode") or "singing")
         performance_label = "数字人口播" if performance_mode == "speaking" else "人物演唱"
-        camera_move, director_guidance = digital_human_director_guidance(index)
-        segment["camera_move"] = camera_move
-        segment["director_guidance"] = director_guidance
-        segment["camera_repeat_gap"] = MIN_CAMERA_REPEAT_GAP
-        # Give Qwen the selected rule as context, then append it again after
-        # optimization so the final H3 prompt cannot silently drop it.
-        prompt = append_director_guidance(
-            f"表演模式：{performance_label}\n{original_prompt}",
-            director_guidance,
-        )
+        prompt = original_prompt
+        engine = "direct"
         if auto_optimize:
+            camera_move, director_guidance = digital_human_director_guidance(index)
+            optimization_input = append_director_guidance(
+                f"表演模式：{performance_label}\n{original_prompt}", director_guidance,
+            )
             try:
                 progress("加载本地提示词优化模型")
                 QwenH3Prompt, DEFAULT_MODEL, DEFAULT_MMPROJ = resolve_qwen_h3()
                 progress("提示词优化中")
                 optimized = QwenH3Prompt.execute(
-                    prompt=prompt,
+                    prompt=optimization_input,
                     skill=skill,
                     duration=duration,
                     llm_model=str(settings.get("llm_model") or DEFAULT_MODEL),
@@ -346,23 +355,33 @@ class XiantuDigitalHumanStudioV3:
                     reference_images={f"reference_image_{i}": image for i, image in enumerate(images)},
                     reference_videos=None,
                 )
-                model_prompt = str(optimized.result[0]).strip()
+                model_prompt = str(optimized.result[0] or "").strip()
                 if model_prompt:
-                    prompt = model_prompt
-                    segment["optimization_engine"] = "qwen_local"
-                else:
-                    segment["optimization_engine"] = "direct"
+                    prompt = append_director_guidance(model_prompt, director_guidance)
+                    engine = "qwen_local"
             except Exception:
-                # Optimization is optional. If the original Qwen node cannot
-                # run, preserve the user's prompt verbatim instead of inventing
-                # replacement guidance in the workbench.
-                segment["optimization_engine"] = "direct"
-        prompt = append_director_guidance(prompt, director_guidance)
+                # Local optimization is optional. Preserve both the input and the previous draft.
+                engine = "direct"
+            if engine == "direct":
+                progress("本地提示词优化未完成，使用原始提示词，保留已有优化稿")
         prompt = normalize_reference_tokens(prompt, len(images))
         if auto_optimize:
-            segment["optimized_prompt"] = prompt
-        state["segments"][index] = segment
-        save_state(state)
+            # Re-read under the project lock. An optimizer may run while a user edits the project.
+            with STATE_LOCK:
+                latest = read_state(project_id)
+                _, target = queued_segment(latest, index, dh3_prompt, dh3_unique_id)
+                if target.get("id") != segment.get("id"):
+                    raise ValueError("优化期间分镜已改变，未覆盖其他镜头。")
+                changed = any(target.get(key) != segment.get(key)
+                              for key in ("optimized_prompt", "original_prompt"))
+                if changed:
+                    raise ValueError("优化期间提示词已修改，已保留编辑稿，请重新提交。")
+                target["optimization_engine"] = engine
+                if engine == "qwen_local":
+                    target.update(optimized_prompt=prompt, camera_move=camera_move,
+                                  director_guidance=director_guidance, camera_repeat_gap=MIN_CAMERA_REPEAT_GAP)
+                    segment = target
+                save_state(latest)
         frames = max(5, round(duration * 24))
         frames += (5 - frames % 17) % 17
         progress("准备 H3 参考条件", f"{width}×{height} · {frames} 帧")
@@ -413,7 +432,7 @@ class XiantuDigitalHumanMediaV3:
             "project_id": ("STRING", {"default": ""}),
             "segment_index": ("INT", {"default": 0, "min": 0, "max": 9999}),
             "model_profile": (["longcat16", "echomimic_flash"],),
-        }}
+        }, "hidden": {"dh3_prompt": "PROMPT", "dh3_unique_id": "UNIQUE_ID"}}
 
     RETURN_TYPES = ("IMAGE", "AUDIO", "STRING", "INT", "INT", "FLOAT", "INT", "STRING")
     RETURN_NAMES = ("参考图", "原音频", "提示词", "宽度", "高度", "帧率", "帧数", "文件名")
@@ -422,13 +441,9 @@ class XiantuDigitalHumanMediaV3:
     OUTPUT_NODE = True
     IS_CHANGED = XiantuDigitalHumanStudioV3.IS_CHANGED
 
-    def process(self, project_id, segment_index=0, model_profile="longcat16"):
+    def process(self, project_id, segment_index=0, model_profile="longcat16", dh3_prompt=None, dh3_unique_id=None):
         state = read_state(project_id)
-        segments = state.get("segments") or []
-        if not segments:
-            raise ValueError("工作台中还没有分镜。")
-        index = max(0, min(int(segment_index), len(segments) - 1))
-        segment = segments[index]
+        index, segment = queued_segment(state, segment_index, dh3_prompt, dh3_unique_id)
         refs = reference_records(state, segment)
         if not refs:
             raise ValueError("当前分镜还没有参考图。")

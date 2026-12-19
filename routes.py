@@ -26,6 +26,52 @@ from .storage import (
     save_state_preserving_generated_prompts,
 )
 
+from .nodes import queued_segment
+
+
+_DH3_TYPES = {"XiantuDigitalHumanStudioV3", "XiantuDigitalHumanMediaV3"}
+
+
+def _snapshot_dh3_prompts(request):
+    # Covers external canvas submissions too. Preserve an earlier browser snapshot
+    # so an intervening edit is detected by the node, never silently retargeted.
+    for spec in (request.get("prompt") or {}).values():
+        if not isinstance(spec, dict) or spec.get("class_type") not in _DH3_TYPES:
+            continue
+        try:
+            meta = spec.setdefault("_meta", {})
+            if "xiantu_dhv3_shot" in meta:
+                continue
+            inputs = spec["inputs"]
+            state = read_state(inputs["project_id"])
+            _, segment = queued_segment(state, inputs.get("segment_index", 0))
+            meta["xiantu_dhv3_shot"] = {"id": segment.get("id"), "start": segment.get("start", 0),
+                                       "end": segment.get("end", 0)}
+        except (KeyError, OSError, TypeError, ValueError, AttributeError):
+            # Defer invalid input reporting to the selected node, as usual.
+            continue
+    return request
+
+
+def _studio_owners(graph, output_id):
+    todo, seen, owners = [str(output_id)], set(), set()
+    while todo:
+        current = todo.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if graph.get(current, {}).get("class_type") in _DH3_TYPES:
+            owners.add(current)
+        for link in (graph.get(current, {}).get("inputs") or {}).values():
+            if (isinstance(link, (list, tuple)) and len(link) == 2 and isinstance(link[1], int)
+                    and str(link[0]) in graph):
+                todo.append(str(link[0]))
+    return owners
+
+
+if hasattr(PromptServer.instance, "add_on_prompt_handler"):
+    PromptServer.instance.add_on_prompt_handler(_snapshot_dh3_prompts)
+
 
 routes = PromptServer.instance.routes
 
@@ -564,12 +610,16 @@ async def finalize_results(request):
         if not status.get("completed") or status.get("status_str") == "error":
             raise ValueError("工作流尚未完成，保留原视频，等待完成后裁剪补帧")
         graph = (entry.get("prompt") or [None, None, {}])[2]
-        inputs = (graph.get(str(payload.get("node_id"))) or {}).get("inputs") or {}
-        if str(inputs.get("project_id") or "") != project_id:
+        owner = str(payload.get("node_id"))
+        spec = graph.get(owner) or {}
+        inputs = spec.get("inputs") or {}
+        if spec.get("class_type") not in _DH3_TYPES or str(inputs.get("project_id") or "") != project_id:
             raise ValueError("生成记录不属于当前数字人项目")
-        index = int(inputs.get("segment_index", 0))
-        segment = state["segments"][index]
-        seconds = float(segment["end"]) - float(segment["start"])
+        snapshot = (spec.get("_meta") or {}).get("xiantu_dhv3_shot")
+        if not snapshot or not snapshot.get("id"):
+            raise ValueError("生成记录缺少分镜快照，保留原始文件")
+        _, segment = queued_segment(state, inputs.get("segment_index", 0), graph, owner)
+        seconds = float(snapshot["end"]) - float(snapshot["start"])
         def collect(value):
             if isinstance(value, list):
                 return [item for part in value for item in collect(part)]
@@ -579,16 +629,27 @@ async def finalize_results(request):
                 return [value]
             return [item for part in value.values() for item in collect(part)]
         def key(item):
-            return (item.get("type", "output"), item.get("subfolder", ""), item.get("filename"))
-        known = {key(item) for item in collect(entry.get("outputs") or {})}
-        items = []
+            return (item.get("type", "output"), str(item.get("subfolder") or "").replace("\\", "/"), item.get("filename"))
+        files = {}
+        for node_id, output in (entry.get("outputs") or {}).items():
+            owners = _studio_owners(graph, node_id)
+            for item in collect(output):
+                if item.get("type", "output") == "output":
+                    files.setdefault(key(item), set()).update(owners)
+        items, warnings, seen = [], [], set()
         for record in payload.get("items") or []:
-            if key(record) not in known:
+            file_key = key(record)
+            owners = files.get(file_key, set())
+            if owner not in owners or file_key in seen:
+                continue
+            seen.add(file_key)
+            if len(owners) != 1:
+                warnings.append("视频由多个数字人节点共同输出，已保留原文件，未自动裁剪")
                 continue
             result = await asyncio.to_thread(finalize_video, _output_file(record), seconds,
                                              project_dir(project_id) / "padded-video-backups")
             items.append({**record, **result})
-        return ok(items=items)
+        return ok(items=items, warnings=warnings)
     except Exception as exc:
         return error(exc)
 

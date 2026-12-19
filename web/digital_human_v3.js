@@ -13,6 +13,57 @@ link.href = new URL("./digital_human_v3.css?v=20261125-per-image-global2", impor
 
 const NODE = "XiantuDigitalHumanStudioV3";
 const MEDIA_NODE = "XiantuDigitalHumanMediaV3";
+function newStudioId(){
+    if(typeof globalThis.crypto?.randomUUID==="function")return globalThis.crypto.randomUUID();
+    const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
+    bytes[6]=(bytes[6]&15)|64;
+    bytes[8]=(bytes[8]&63)|128;
+    return Array.from(bytes,(v,i)=>([4,6,8,10].includes(i)?"-":"")+v.toString(16).padStart(2,"0")).join("");
+}
+function inputNodes(graph,key){
+    return Object.values(graph[key]?.inputs||{}).filter(value=>Array.isArray(value)&&value.length===2&&
+        Number.isInteger(value[1])&&Object.hasOwn(graph,String(value[0]))).map(value=>String(value[0]));
+}
+function studioOwners(graph,output){
+    const todo=[String(output)],seen=new Set(),owners=new Set();
+    while(todo.length){
+        const key=todo.pop();
+        if(seen.has(key))continue;
+        if([NODE,MEDIA_NODE].includes(graph[key]?.class_type))owners.add(key);
+        seen.add(key);
+        todo.push(...inputNodes(graph,key));
+    }
+    return owners;
+}
+function studioPrompt(graphPrompt,owner,projectId,index,shot){
+    const graph=graphPrompt.output,id=String(owner),spec=graph[id];
+    if(![NODE,MEDIA_NODE].includes(spec?.class_type))throw new Error("当前数字人节点不在提交画布中");
+    const keep=new Set(Object.keys(graph).filter(key=>studioOwners(graph,key).has(id)));
+    for(const key of keep)for(const dep of inputNodes(graph,key))keep.add(dep);
+    const output=Object.fromEntries([...keep].map(key=>[key,graph[key]]));
+    output[id]={...spec,inputs:{...spec.inputs,project_id:projectId,segment_index:index},
+        _meta:{...spec._meta,xiantu_dhv3_shot:{id:shot.id,start:shot.start,end:shot.end}}};
+    return {...graphPrompt,output};
+}
+function widgetNodes(graph,output){
+    const nodes=new Set();
+    for(const id of Object.keys(output)){
+        let canvas=graph;
+        for(const key of id.split(":")){
+            const target=canvas?.getNodeById?.(key)??canvas?.getNodeById?.(Number(key))??
+                canvas?._nodes?.find(n=>String(n.id)===key);
+            if(!target)break;
+            nodes.add(target);
+            canvas=target.subgraph;
+        }
+    }
+    return [...nodes];
+}
+function studioWidgets(nodes,phase){
+    for(const target of nodes)for(const widget of target.widgets||[]){
+        if(typeof widget[phase]==="function")widget[phase]({isPartialExecution:true});
+    }
+}
 const MODEL_PROFILES = Object.freeze([{id:"h3",label:"H3模型"}]);
 const $ = (root, selector) => root.querySelector(selector);
 const $$ = (root, selector) => [...root.querySelectorAll(selector)];
@@ -255,13 +306,18 @@ function studio(node) {
     const normalizeAudioTracks = () => {
         if(!state)return;
         if(!Array.isArray(state.audio_tracks))state.audio_tracks=[];
-        if(!state.audio_tracks.length&&state.audio?.path)state.audio_tracks=[{...state.audio,id:state.audio.id||crypto.randomUUID().replaceAll("-","").slice(0,12),duration:Number(state.duration||0),sample_rate:Number(state.sample_rate||0),offset:0,volume:1,muted:false}];
-        state.audio_tracks.forEach((track,index)=>{track.id ||= crypto.randomUUID().replaceAll("-","").slice(0,12);track.label=`A${index+1}`;track.offset=Number(track.offset||0);track.volume=Number.isFinite(Number(track.volume))?Number(track.volume):1;track.muted=!!track.muted;});
+        if(!state.audio_tracks.length&&state.audio?.path)state.audio_tracks=[{...state.audio,id:state.audio.id||newStudioId().replaceAll("-","").slice(0,12),duration:Number(state.duration||0),sample_rate:Number(state.sample_rate||0),offset:0,volume:1,muted:false}];
+        state.audio_tracks.forEach((track,index)=>{track.id ||= newStudioId().replaceAll("-","").slice(0,12);track.label=`A${index+1}`;track.offset=Number(track.offset||0);track.volume=Number.isFinite(Number(track.volume))?Number(track.volume):1;track.muted=!!track.muted;});
         state.selected_audio_track=Math.max(0,Math.min(Number(state.selected_audio_track||0),Math.max(0,state.audio_tracks.length-1)));
         state.audio=selectedAudioTrack()||null;
     };
     const normalizeSegments = () => {
-        state?.segments?.forEach((segment,index)=>segment.name=`分镜 ${String(index+1).padStart(2,"0")}`);
+        const used=new Set();
+        state?.segments?.forEach((segment,index)=>{
+            if(!segment.id||used.has(String(segment.id)))segment.id=newStudioId().replaceAll("-","").slice(0,12);
+            used.add(String(segment.id));
+            segment.name='分镜 '+String(index+1).padStart(2,"0");
+        });
         const last=state?.segments?.[state.segments.length-1],duration=Number(state?.duration||0);
         if(last&&duration>Number(last.start))last.end=duration;
     };
@@ -460,92 +516,149 @@ function studio(node) {
         if(current&&player.dataset.resultId!==current.id){player.dataset.resultId=current.id;player.src=resultUrl(current);player.hidden=false;empty.hidden=true;$(root,"[data-preview-title]").textContent=`${current.segment_name} · ${Number(current.duration||0).toFixed(2)} 秒`;}else if(!current){delete player.dataset.resultId;player.removeAttribute("src");player.load();player.hidden=true;empty.hidden=false;$(root,"[data-preview-title]").textContent="未选择";}
         $(root,"[data-result-all]").checked=!!visible.length&&visible.every(({record})=>record.selected);
     }
+    const studioGraph=app.rootGraph||app.graph;
+    const studioClass=String(node.comfyClass||node.type);
+    const validateStudio=prompt=>{
+        const graph=app.rootGraph||app.graph;
+        const live=graph?.getNodeById?.(node.id)??graph?._nodes?.find(n=>String(n.id)===String(node.id));
+        const project=live?.widgets?.find(w=>w.name==="project_id");
+        if(graph!==studioGraph||live!==node||String(live?.comfyClass||live?.type)!==studioClass||
+            ![NODE,MEDIA_NODE].includes(studioClass)||String(project?.value)!==String(generationProjectId))
+            throw new Error("工作流、数字人节点或项目已切换，已停止原批次");
+        if(prompt){
+            const spec=prompt.output?.[String(node.id)];
+            if(spec?.class_type!==studioClass||String(spec?.inputs?.project_id)!==String(generationProjectId))
+                throw new Error("当前画布中的数字人节点或项目已改变，未提交其他项目");
+        }
+    };
     const collectVideoItems = (value, output=[]) => {
         if(Array.isArray(value)){for(const item of value)collectVideoItems(item,output);return output;}
         if(!value||typeof value!=="object")return output;
-        if(value.filename&&/\.(mp4|webm|mov|mkv|gif)$/i.test(String(value.filename))){output.push(value);return output;}
+        if(value.filename&&/\.(mp4|webm|mov|mkv|gif|avi|m4v)$/i.test(String(value.filename))){output.push(value);return output;}
         for(const item of Object.values(value))collectVideoItems(item,output);
         return output;
     };
-    const appendVideoResults = async (candidates, resultSegmentIndex=state.selected_segment, completedPromptId="") => {
+    const appendVideoResults = async (candidates,shot,completedPromptId) => {
+        const projectId=state.id;
         if(!candidates.length)return 0;
         candidates=[...new Map(candidates.map(item=>[`${item.type||"output"}/${item.subfolder||""}/${item.filename}`,item])).values()];
         if(completedPromptId){
             if(ownsGeneration())showExecutionStage("裁剪补齐帧／封装视频中");
-            try{const data=await jsonFetch(endpoint(state,"/results/finalize"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt_id:completedPromptId,node_id:String(node.id),items:candidates})});candidates=data.items;for(const item of candidates)if(item.warning)notify(item.warning,true);}
+            try{const data=await jsonFetch(endpoint(state,"/results/finalize"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt_id:completedPromptId,node_id:String(node.id),items:candidates})});candidates=data.items;for(const warning of data.warnings||[])notify(warning,true);for(const item of candidates)if(item.warning)notify(item.warning,true);}
             catch(error){notify(`补帧裁剪失败，原视频已保留：${error.message}`,true);}
         }
-        try{const latest=await jsonFetch(endpoint(state));if(latest?.project){state=latest.project;normalizeAudioTracks();normalizeSegments();}}catch{}
+        const latest=await jsonFetch(endpoint(state));
+        if(state.id!==projectId||latest?.project?.id!==projectId)throw new Error("项目已切换，未写入其他项目");
+        state=latest.project;normalizeAudioTracks();normalizeSegments();
         state.results ||= [];
-        const segment=state.segments[resultSegmentIndex]||selected();let added=0,lastId="",changed=false;
+        const resultSegmentIndex=state.segments.findIndex(item=>String(item.id)===String(shot.id));
+        if(resultSegmentIndex<0)throw new Error("原分镜已删除，已保留生成视频");
+        const segment=state.segments[resultSegmentIndex];let added=0,lastId="",changed=false;
         for(const item of candidates){
             const fingerprint=`${item.type||"output"}/${item.subfolder||""}/${item.filename}`,existing=state.results.find(record=>record.fingerprint===fingerprint);
             if(existing){if(completedPromptId&&Number(item.duration)>0){existing.duration=item.duration;existing.created=Date.now();const player=$(root,"[data-result-video]");if(player.dataset.resultId===existing.id)delete player.dataset.resultId;changed=true;}continue;}
-            const id=crypto.randomUUID().replaceAll("-","").slice(0,12);
+            const id=newStudioId().replaceAll("-","").slice(0,12);
             state.results.push({id,fingerprint,filename:item.filename,subfolder:item.subfolder||"",type:item.type||"output",format:item.format||"video/mp4",segment_id:segment.id,segment_index:resultSegmentIndex,segment_name:`${String(resultSegmentIndex+1).padStart(2,"0")} - ${segment.name}`,duration:Number(item.duration)||Math.max(0,Number(segment.end||0)-Number(segment.start||0)),created:Date.now(),selected:false});lastId=id;added++;
         }
         if(added||changed){if(lastId)previewResultId=lastId;await save({throwOnError:true});renderResults();if(added)notify(`已加入 ${added} 个生成视频`);}
         return added;
     };
-    const ownedHistoryVideos=entry=>collectVideoItems(Object.fromEntries(Object.entries(entry?.outputs||{}).filter(([id])=>ownsOutputNode(id))));
-    const captureHistoryResults = async (promptId, segmentIndex, completedEntry=null) => {
-        if(!promptId)return 0;
-        if(completedEntry)return await appendVideoResults(ownedHistoryVideos(completedEntry),segmentIndex,promptId);
-        try{for(let attempt=0;attempt<10;attempt++){if(attempt)await new Promise(resolve=>setTimeout(resolve,250));const response=await api.fetchApi(`/history/${encodeURIComponent(promptId)}`);if(!response.ok)continue;const history=await response.json(),entry=history?.[promptId];if(!entry?.status?.completed)continue;const items=ownedHistoryVideos(entry);if(items.length)return await appendVideoResults(items,segmentIndex,promptId);}notify("工作流已完成，但历史记录中没有找到视频文件",true);return 0;}catch(error){notify(`读取生成视频失败：${error.message}`,true);return 0;}
-    };
-    const ownsOutputNode = id => {
-        const graph=node.graph||app.graph,seen=new Set(),todo=[node];
-        while(todo.length){const current=todo.shift();if(!current||seen.has(String(current.id)))continue;
-            seen.add(String(current.id));if(String(current.id)===String(id))return true;
-            for(const output of current.outputs||[])for(const linkId of output.links||[]){const link=graph?.links?.[linkId];if(link)todo.push(graph.getNodeById?.(link.target_id));}}
-        return false;
-    };
-    const captureResult = async ({detail}) => {
-        if(!state||!ownsOutputNode(detail?.node))return;
-        if(String(detail?.node)===String(node.id)){
-            try{
-                const data=await jsonFetch(endpoint(state));
-                state=data.project;state.audio_cuts ||= [];state.results ||= [];
-                normalizeAudioTracks();normalizeSegments();syncWidgets();renderScenes();
-                if(state.settings?.auto_optimize&&selected().optimized_prompt)promptView="optimized";
-                renderForm();
-                if(state.settings?.auto_optimize&&selected().optimized_prompt)notify("提示词优化完成，已显示在“优化后”页");
-            }catch(error){notify(`刷新优化提示词失败：${error.message}`,true);}
-        }
-        // Batch results are recorded once from the completed prompt history.
-        // Per-node "executed" events can arrive late and must never guess the
-        // segment from a counter that may already have advanced.
-        if(generationActive)return;
-        if(!detail?.output)return;
-        const candidates=collectVideoItems(detail.output);
-        const resultSegmentIndex=generationActive&&generationQueueIndices.length?generationQueueIndices[Math.min(generationCompleted,generationQueueIndices.length-1)]:state.selected_segment;
-        await appendVideoResults(candidates,resultSegmentIndex);
-    };
-    let generationTotal=0,generationCompleted=0,generationQueueIndices=[],generationOriginalIndex=0,generationAdvancing=false,generationPromptId="";
-    const completedPromptIds=new Set();
+    let generationTotal=0,generationCompleted=0,generationPlan=[],generationProjectId="",generationOriginalId="",generationAdvancing=false,generationPromptId="";
+    const completedPromptIds=new Set(),externalPending=new Set();
     const ownsGeneration=()=>generationActive&&generationOwnerToken&&node._dh3GenerationOwner===generationOwnerToken;
-    const activeSceneNumber=()=>Number(generationQueueIndices[Math.min(generationCompleted,generationQueueIndices.length-1)]??0)+1;
-    const readComfyQueue=async()=>{const response=await api.fetchApi("/queue");if(!response.ok)throw new Error("无法读取 ComfyUI 队列");const data=await response.json();return [...(data.queue_running||[]),...(data.queue_pending||[])];};
-    const readComfyHistory=async(promptId="")=>{const path=promptId?`/history/${encodeURIComponent(promptId)}`:"/history?max_items=64";const response=await api.fetchApi(path);if(!response.ok)throw new Error("无法读取 ComfyUI 生成记录");return await response.json();};
-    const queuePromptIds=items=>new Set(items.map(item=>String(item?.[1]||"")).filter(Boolean));
-    const resolveQueuedPromptId=async(segmentIndex,beforeIds,directResult)=>{
-        const direct=String(directResult?.prompt_id||directResult?.promptId||"");if(direct)return direct;
-        for(let attempt=0;attempt<12;attempt++){
-            if(attempt)await new Promise(resolve=>setTimeout(resolve,100));
-            const items=await readComfyQueue();
-            const matches=items.filter(item=>{const id=String(item?.[1]||"");const promptNode=item?.[2]?.[String(node.id)];return id&&!beforeIds.has(id)&&String(promptNode?.inputs?.project_id||"")===String(state.id)&&Number(promptNode?.inputs?.segment_index)===Number(segmentIndex);}).sort((a,b)=>Number(b?.[0]||0)-Number(a?.[0]||0));
-            if(matches.length)return String(matches[0][1]);
-            // Native app.queuePrompt returns a boolean in both old and new
-            // frontends. A cached/fast prompt may already have left /queue.
-            const history=await readComfyHistory();
-            const finished=Object.entries(history||{}).filter(([id,entry])=>{const input=entry?.prompt?.[2]?.[String(node.id)]?.inputs;return !beforeIds.has(id)&&String(input?.project_id||"")===String(state.id)&&Number(input?.segment_index)===Number(segmentIndex);}).sort((a,b)=>Number(b[1]?.prompt?.[0]||0)-Number(a[1]?.prompt?.[0]||0));
-            if(finished.length)return String(finished[0][0]);
-        }
-        return "";
+    const activeSceneNumber=()=>Number(generationPlan[Math.min(generationCompleted,generationPlan.length-1)]?.index??0)+1;
+    const readComfyHistory=async id=>{
+        const response=await api.fetchApi("/history/"+encodeURIComponent(id));
+        if(!response.ok)throw new Error("无法读取 ComfyUI 生成记录");
+        return await response.json();
     };
-    const restoreGenerationSelection=async()=>{state.selected_segment=Math.max(0,Math.min(generationOriginalIndex,state.segments.length-1));syncWidgets();await save();render();};
+    const captureHistoryResults=async(promptId,entry,expected=null)=>{
+        const graph=entry?.prompt?.[2]||{},spec=graph[String(node.id)],shot=spec?._meta?.xiantu_dhv3_shot;
+        const index=Number(spec?.inputs?.segment_index??0);
+        if(![NODE,MEDIA_NODE].includes(spec?.class_type)||!state||String(spec.inputs?.project_id)!==String(state.id)||
+            !shot?.id||!Number.isInteger(index)||!state.segments.some(s=>String(s.id)===String(shot.id))||
+            (expected&&(generationProjectId!==state.id||index!==expected.index||String(shot.id)!==String(expected.id)))){
+            if(expected)throw new Error("完成记录与提交分镜不一致，未改写其他镜头");
+            return null;
+        }
+        // A mixed video (for example, A's portrait and B's audio) must not be
+        // trimmed to either project's duration. Also group duplicate file records.
+        const videos=new Map(),owner=String(node.id);
+        for(const [key,output] of Object.entries(entry.outputs||{})){
+            const sources=studioOwners(graph,key);
+            for(const item of collectVideoItems(output)){
+                if((item.type&&item.type!=="output")||/preview/i.test(graph[key]?.class_type||""))continue;
+                if(expected&&!/\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(item.filename))continue;
+                const file=JSON.stringify([String(item.subfolder||"").replaceAll("\\","/"),item.filename]);
+                if(!videos.has(file))videos.set(file,{item,owners:new Set()});
+                for(const id of sources)videos.get(file).owners.add(id);
+            }
+        }
+        const items=[];let shared=0;
+        for(const {item,owners} of videos.values()){
+            if(!owners.has(owner))continue;
+            if(owners.size>1){shared++;continue;}
+            items.push(item);
+        }
+        if(items.length)await appendVideoResults(items,shot,promptId);
+        const projectId=state.id;
+        const data=await jsonFetch(endpoint(state));
+        if(closed||projectId!==state.id||data.project?.id!==projectId)return null;
+        state=data.project;state.results||=[];normalizeAudioTracks();normalizeSegments();syncWidgets();renderScenes();
+        const current=selected(),own=String(current?.id)===String(shot.id);
+        if(own&&state.settings?.auto_optimize&&spec.class_type===NODE){
+            if(current.optimization_engine==="qwen_local"&&current.optimized_prompt){
+                promptView="optimized";
+                notify("提示词优化完成，已显示在“优化后”页");
+            }else if(current.optimization_engine==="direct"){
+                promptView="original";
+                notify("本地优化未完成，本次使用原始提示词，已保留原优化稿",true);
+            }
+        }
+        renderForm();renderResults();
+        if(shared){
+            const message=shared+" 个视频由多个数字人节点共同输出，已保留原文件，未自动裁剪或归入本项目";
+            notify(message,true);
+            if(generationActive)appendRunLog(message);
+            if(expected&&!items.length)throw new Error(message);
+        }
+        return items.length+shared;
+    };
+    // Unmanaged canvas submissions are only attributed after the server confirms
+    // the prompt, original project, shot and output links in its completed history.
+    const captureExternal=async promptId=>{
+        if(!promptId||closed||generationActive||externalPending.has(promptId)||completedPromptIds.has(promptId))return;
+        externalPending.add(promptId);
+        try{
+            for(let attempt=0;attempt<10;attempt++){
+                if(attempt)await new Promise(resolve=>setTimeout(resolve,250));
+                if(generationActive||closed)return;
+                const entry=(await readComfyHistory(promptId))?.[promptId];
+                if(generationActive||closed||entry?.status?.status_str==="error")return;
+                if(!entry?.status?.completed)continue;
+                if(await captureHistoryResults(promptId,entry)!==null)completedPromptIds.add(promptId);
+                return;
+            }
+        }catch(error){notify("读取生成视频失败："+error.message,true);}
+        finally{externalPending.delete(promptId);}
+    };
+    const captureResult=({detail})=>{
+        if(!generationActive&&state&&detail?.prompt_id&&collectVideoItems(detail.output).length)
+            return captureExternal(String(detail.prompt_id));
+    };
+    const restoreGenerationSelection=async()=>{
+        if(!state||generationProjectId!==state.id)return;
+        const index=state.segments.findIndex(s=>String(s.id)===String(generationOriginalId));
+        if(index>=0)state.selected_segment=index;
+        syncWidgets();await save();render();
+    };
+    let missingTaskChecks=0;
+    const watchGeneration=promptId=>{
+        clearInterval(generationHistoryTimer);
+        generationHistoryTimer=setInterval(()=>{void generationSucceeded({detail:{prompt_id:promptId}});},1500);
+    };
     const checkGenerationStop=()=>{if(generationStopRequested)throw new Error("用户停止生成");};
-    const stopGeneration=async()=>{
+    const requestGenerationStop=async()=>{
         generationStopRequested=true;
         cleanupController?.abort();
         clearInterval(generationHistoryTimer);generationHistoryTimer=0;
@@ -574,31 +687,74 @@ function studio(node) {
         if(node._dh3GenerationOwner===generationOwnerToken)node._dh3GenerationOwner="";
         await restoreGenerationSelection().catch(()=>{});
     };
+    const stopGeneration=async()=>{
+        try{await requestGenerationStop();}
+        catch(error){
+            generationStopRequested=false;
+            if(generationPromptId&&ownsGeneration()){
+                missingTaskChecks=0;
+                watchGeneration(generationPromptId);
+                setGenerationState("running",generationPercent,"停止请求失败，已恢复跟踪："+error.message);
+                notify("停止请求失败，已恢复跟踪："+error.message,true);
+            }else throw error;
+        }
+    };
     const submitGenerationAt=async position=>{
         checkGenerationStop();
         clearInterval(generationHistoryTimer);generationHistoryTimer=0;generationPromptId="";generationObservedPrompt="";generationEarlyEvents=[];activeExecutionNode=null;
-        const segmentIndex=generationQueueIndices[position];
-        if(!Number.isInteger(segmentIndex))throw new Error("批量队列中的分镜索引无效");
+        missingTaskChecks=0;
+        const shot=generationPlan[position],segmentIndex=shot?.index;
+        const validateShot=prompt=>{
+            validateStudio(prompt);
+            const current=state.segments[segmentIndex];
+            if(state.id!==generationProjectId||!shot?.id||!current||current.id!==shot.id||
+                Number(current.start)!==shot.start||Number(current.end)!==shot.end)
+                throw new Error("排队后项目、分镜或时间范围已改变，请核对后重新提交");
+        };
+        validateShot();
         state.selected_segment=segmentIndex;syncWidgets();await save({throwOnError:true});renderScenes();renderForm();checkGenerationStop();
         // Save responses and delayed UI events are allowed to refresh state,
         // but the hidden Comfy widget must be locked to this exact queue item.
         if(segmentWidget)segmentWidget.value=segmentIndex;
         node.setDirtyCanvas?.(true,true);
         setGenerationState("submitting",0,`正在提交实际分镜 ${segmentIndex+1}（批次 ${position+1}/${generationTotal}）· 0%`);
-        const beforeIds=queuePromptIds(await readComfyQueue());
-        for(const id of Object.keys(await readComfyHistory()))beforeIds.add(id);
-        checkGenerationStop();
+        checkGenerationStop();validateShot();
         directorTools.applyMarks();
-        const queued=await app.queuePrompt(0,1);
-        generationPromptId=await resolveQueuedPromptId(segmentIndex,beforeIds,queued);
-        if(!generationPromptId)throw new Error(`分镜 ${segmentIndex+1} 提交后未返回 prompt_id，已停止批量推进`);
+        // Discover the serialized branch first so unrelated workflows never advance
+        // their seed controls. Serialize again after beforeQueued mutates seed widgets.
+        const build=async()=>{
+            checkGenerationStop();validateShot();
+            const graph=await app.graphToPrompt();
+            checkGenerationStop();validateShot(graph);
+            return studioPrompt(graph,node.id,generationProjectId,segmentIndex,shot);
+        };
+        let prompt=await build();
+        const participants=widgetNodes(studioGraph,prompt.output);
+        if(participants.some(n=>n.widgets?.some(w=>typeof w.beforeQueued==="function"))){
+            studioWidgets(participants,"beforeQueued");
+            const initial=Object.keys(prompt.output);
+            prompt=await build();
+            if(initial.length!==Object.keys(prompt.output).length||initial.some(id=>!Object.hasOwn(prompt.output,id)))
+                throw new Error("工作流连线已改变，请核对后重新提交");
+        }
+        checkGenerationStop();validateShot(prompt);
+        const queued=await api.queuePrompt(0,prompt);
+        generationPromptId=String(queued?.prompt_id||queued?.promptId||"");
+        if(!generationPromptId)throw new Error("本次提交没有返回任务编号，已停止推进，未认领其他任务");
+        try{studioWidgets(participants,"afterQueued");}
+        catch(error){notify("任务已提交，控件更新失败："+error.message,true);}
+        const errors=Object.keys(queued.node_errors||{});
+        if(errors.length&&!generationStopRequested){
+            completedPromptIds.add(generationPromptId);
+            throw new Error("工作流部分节点校验失败，未推进下一分镜。请检查节点 "+errors.join("、"));
+        }
         const earlyEvents=generationEarlyEvents;generationEarlyEvents=[];
         if(generationStopRequested){await stopGeneration();return;}
         setGenerationState("running",0,`实际分镜 ${segmentIndex+1}（批次 ${position+1}/${generationTotal}）· 等待采样 0%`);
         const promptId=generationPromptId;
         // Recover completion/result events lost during submission or reconnect.
         for(const detail of earlyEvents)generationInternalProgress({detail});
-        generationHistoryTimer=setInterval(()=>{void generationSucceeded({detail:{prompt_id:promptId}});},1500);
+        watchGeneration(promptId);
         void generationSucceeded({detail:{prompt_id:promptId}});
     };
     let generationObservedPrompt="";
@@ -628,27 +784,42 @@ function studio(node) {
     const generationProgressState=({detail})=>{if(!matchesGenerationEvent(detail))return;for(const [id,item] of Object.entries(detail?.nodes||{})){if(item.prompt_id!=null&&String(item.prompt_id)!==generationPromptId)continue;if(item.state!=="running")continue;const key=item.display_node_id??item.node_id??id;generationProgress({detail:{prompt_id:generationPromptId,node:key,value:item.value,max:Number(item.max)>1||Number(item.value)>0?item.max:0}});}};
     const generationSucceeded = async({detail}) => {
         const promptId=String(detail?.prompt_id||"");
-        if(!generationActive&&promptId){
-            try{const entry=(await readComfyHistory(promptId))?.[promptId],inputs=entry?.prompt?.[2]?.[String(node.id)]?.inputs;
-                if(entry?.status?.completed&&entry.status.status_str!=="error"&&String(inputs?.project_id||"")===String(state.id))await captureHistoryResults(promptId,Number(inputs.segment_index||0),entry);
-            }catch(error){notify(`读取生成视频失败：${error.message}`,true);}return;
-        }
+        if(!generationActive&&promptId)return captureExternal(promptId);
         if(!ownsGeneration()||generationStopRequested||generationAdvancing)return;
         if(!promptId||promptId!==generationPromptId||completedPromptIds.has(promptId))return;
         generationAdvancing=true;
-        const finishedIndex=generationQueueIndices[Math.min(generationCompleted,generationQueueIndices.length-1)];
+        const expected=generationPlan[generationCompleted];
+        const finishedIndex=expected.index;
         try{
             let entry;
             try{entry=(await readComfyHistory(promptId))?.[promptId];}catch{return;}
-            if(!ownsGeneration()||promptId!==generationPromptId||!entry)return;
+            if(!ownsGeneration()||generationStopRequested||promptId!==generationPromptId)return;
+            if(!entry){
+                let queue;
+                try{
+                    const response=await api.fetchApi("/queue");
+                    if(!response.ok)return;
+                    queue=await response.json();
+                }catch{return;}
+                if(!ownsGeneration()||generationStopRequested||promptId!==generationPromptId)return;
+                if(!Array.isArray(queue.queue_running)||!Array.isArray(queue.queue_pending))return;
+                if([...queue.queue_running,...queue.queue_pending].some(item=>String(item?.[1])===promptId)){
+                    missingTaskChecks=0;return;
+                }
+                if(++missingTaskChecks<4)return;
+                try{entry=(await readComfyHistory(promptId))?.[promptId];}catch{return;}
+                if(!ownsGeneration()||generationStopRequested||promptId!==generationPromptId)return;
+                if(!entry)throw new Error("任务已离开队列且无完成记录，可能已被移除，请检查后重试");
+            }
+            missingTaskChecks=0;
             const messages=entry.status?.messages||[];
             const failure=messages.find(item=>item?.[0]==="execution_error"||item?.[0]==="execution_interrupted");
             if(entry.status?.status_str==="error"||failure){await generationFailed({detail:{...failure?.[1],prompt_id:promptId}});return;}
             if(entry.status?.completed!==true&&!messages.some(item=>item?.[0]==="execution_success"))return;
-            const added=await captureHistoryResults(promptId,finishedIndex,entry);
-            if(!added&&!collectVideoItems(entry.outputs||{}).length)notify("工作流已完成，但历史记录中没有找到视频文件",true);
+            const found=await captureHistoryResults(promptId,entry,expected);
+            if(!ownsGeneration()||generationStopRequested||promptId!==generationPromptId)return;
+            if(!found)throw new Error("工作流已执行，但本分镜没有已保存的视频，请检查视频保存节点");
             completedPromptIds.add(promptId);
-            try{const data=await jsonFetch(endpoint(state));state=data.project;state.results||=[];normalizeAudioTracks();normalizeSegments();if(state.settings?.auto_optimize&&selected().optimized_prompt)promptView="optimized";renderForm();renderResults();}catch{}
             if(generationStopRequested)return;setGenerationState("running",100,`实际分镜 ${finishedIndex+1}（批次 ${generationCompleted+1}/${generationTotal}）· 采样 100%`);
             generationCompleted=Math.min(generationTotal,generationCompleted+1);
             const cleanup=runSettings();
@@ -778,7 +949,7 @@ function studio(node) {
         const duration=Number(state?.duration||0),value=Number.isFinite(pinnedTime)?pinnedTime:Number(audio.currentTime||0);
         const index=state?.segments?.findIndex(segment=>value>Number(segment.start)+.01&&value<Number(segment.end)-.01)??-1;
         if(!duration||index<0)return notify("请先把播放游标放到分镜内部的切分位置",true);
-        const current=state.segments[index],next={id:crypto.randomUUID().replaceAll("-","").slice(0,12),start:value,end:Number(current.end),refs:[],original_prompt:"",optimized_prompt:""};
+        const current=state.segments[index],next={id:newStudioId().replaceAll("-","").slice(0,12),start:value,end:Number(current.end),refs:[],original_prompt:"",optimized_prompt:""};
         current.end=value;
         state.segments.splice(index+1,0,next);state.selected_segment=index+1;
         state.audio_cuts ||= [];
@@ -789,7 +960,7 @@ function studio(node) {
     const render = () => { directorTools.syncMarks();renderScenes(); renderAudioTracks(); renderForm(); renderThumbs(); renderAssetLibrary(); renderResults(); $(root,"[data-wave-empty]").hidden=!!decoded; requestAnimationFrame(drawWave); };
     const addSegment = async (position, source=null) => {
         const base=source || selected(), duration=state.duration||0, start=base ? base.end : 0, end=Math.min(duration,start+Math.max(.1,Math.min(5,duration-start)));
-        const item={id:crypto.randomUUID().replaceAll("-","").slice(0,12),name:`分镜 ${String(state.segments.length+1).padStart(2,"0")}`,start,end,refs:source?[...(source.refs||[])]:[],original_prompt:source?.original_prompt||"",optimized_prompt:source?.optimized_prompt||""};
+        const item={id:newStudioId().replaceAll("-","").slice(0,12),name:`分镜 ${String(state.segments.length+1).padStart(2,"0")}`,start,end,refs:source?[...(source.refs||[])]:[],original_prompt:source?.original_prompt||"",optimized_prompt:source?.optimized_prompt||""};
         state.segments.splice(position,0,item);state.selected_segment=position;normalizeSegments();await save();render();
     };
     const addSegmentFromAudio = async () => {
@@ -805,7 +976,7 @@ function studio(node) {
         const nextCut=cuts.find(value=>value>split+.01);
         const end=oldEnd>split+.01?oldEnd:(nextCut??duration);
         current.end=split;
-        const item={id:crypto.randomUUID().replaceAll("-","").slice(0,12),name:`分镜 ${String(state.segments.length+1).padStart(2,"0")}`,start:split,end,refs:[],avatar_refs:[],scene_refs:[],library_refs:[],original_prompt:"",optimized_prompt:""};
+        const item={id:newStudioId().replaceAll("-","").slice(0,12),name:`分镜 ${String(state.segments.length+1).padStart(2,"0")}`,start:split,end,refs:[],avatar_refs:[],scene_refs:[],library_refs:[],original_prompt:"",optimized_prompt:""};
         state.segments.splice(currentIndex+1,0,item);state.selected_segment=currentIndex+1;normalizeSegments();syncWidgets();await save();render();notify(`已从 ${time(split)} 接续新建分镜；上一分镜结束时间已同步`);
     };
     const addSegmentsFromText = async () => {
@@ -814,7 +985,7 @@ function studio(node) {
         const parts=source.split(/(?:\r?\n){2,}|\r?\n|(?<=[。！？!?；;])\s+/).map(value=>value.trim()).filter(Boolean);
         if(!parts.length)return notify("没有识别到可用的分镜文本",true);
         const duration=Number(state.duration||0), length=duration>0?duration/parts.length:5;
-        state.segments=parts.map((text,index)=>({id:crypto.randomUUID().replaceAll("-","").slice(0,12),name:`分镜 ${String(index+1).padStart(2,"0")}`,start:duration>0?index*length:index*5,end:duration>0?(index+1)*length:(index+1)*5,refs:[],avatar_refs:[],scene_refs:[],library_refs:[],original_prompt:text,optimized_prompt:""}));
+        state.segments=parts.map((text,index)=>({id:newStudioId().replaceAll("-","").slice(0,12),name:`分镜 ${String(index+1).padStart(2,"0")}`,start:duration>0?index*length:index*5,end:duration>0?(index+1)*length:(index+1)*5,refs:[],avatar_refs:[],scene_refs:[],library_refs:[],original_prompt:text,optimized_prompt:""}));
         state.selected_segment=0;await save();render();notify(`已按文本生成 ${parts.length} 个分镜`);
     };
     async function uploadAudio(file, mode="add") {
@@ -917,7 +1088,7 @@ function studio(node) {
     $(root,"[data-copy]").onclick=()=>addSegment(state.selected_segment+1,selected());
     $(root,"[data-delete]").onclick=async()=>{if(state.segments.length<=1)return;state.segments.splice(state.selected_segment,1);state.selected_segment=Math.min(state.selected_segment,state.segments.length-1);normalizeSegments();await save();render();};
     $(root,"[data-clear]").onclick=async()=>{
-        state.segments=[{id:crypto.randomUUID().replaceAll("-","").slice(0,12),name:"分镜 01",start:0,end:0,refs:[],original_prompt:"",optimized_prompt:""}];
+        state.segments=[{id:newStudioId().replaceAll("-","").slice(0,12),name:"分镜 01",start:0,end:0,refs:[],original_prompt:"",optimized_prompt:""}];
         state.selected_segment=0;
         state.global_refs=[];state.settings.reference_global=false;
         state.audio=null;state.audio_tracks=[];state.audio_cuts=[];
@@ -1000,10 +1171,15 @@ function studio(node) {
             return;
         }
         generationStopRequested=false;generationLog.length=0;
-        const selectedIndices=state.segments.map((segment,index)=>segment.generate_selected!==false?index:-1).filter(index=>index>=0);
+        normalizeSegments();const selectedIndices=state.segments.map((segment,index)=>segment.generate_selected!==false?index:-1).filter(index=>index>=0);
         if(!selectedIndices.length)return notify("请先勾选至少一个要生成的分镜",true);
-        generationOwnerToken=crypto.randomUUID();node._dh3GenerationOwner=generationOwnerToken;
-        generationOriginalIndex=state.selected_segment;generationQueueIndices=Object.freeze([...selectedIndices]);generationTotal=selectedIndices.length;generationCompleted=0;generationAdvancing=false;generationPromptId="";completedPromptIds.clear();setGenerationState("submitting",0,`准备严格按顺序生成 ${generationTotal} 个分镜 · 0%`);
+        generationOwnerToken=newStudioId();node._dh3GenerationOwner=generationOwnerToken;
+        generationOriginalId=selected()?.id;generationProjectId=state.id;
+        generationPlan=selectedIndices.map(index=>{
+            const shot=state.segments[index];
+            return Object.freeze({index,id:shot.id,start:Number(shot.start),end:Number(shot.end)});
+        });
+        generationTotal=selectedIndices.length;generationCompleted=0;generationAdvancing=false;generationPromptId="";completedPromptIds.clear();setGenerationState("submitting",0,`准备严格按顺序生成 ${generationTotal} 个分镜 · 0%`);
         try{
             const removed=0;
             await submitGenerationAt(0);
@@ -1017,7 +1193,14 @@ function studio(node) {
     };
     $$(root,"[data-result-tab]").forEach(tab=>tab.onclick=()=>{resultView=tab.dataset.resultTab;previewResultId="";renderResults();});
     $(root,"[data-result-all]").onchange=event=>{state.results.filter(record=>resultKind(record)===resultView).forEach(record=>record.selected=event.target.checked);save();renderResults();};
-    $(root,"[data-result-delete]").onclick=async()=>{const count=state.results.filter(record=>record.selected).length;if(!count)return notify("请先选择要删除的生成记录",true);state.results=state.results.filter(record=>!record.selected);if(!state.results.some(record=>record.id===previewResultId))previewResultId="";await save();renderResults();notify(`已删除 ${count} 条生成记录`);};
+    $(root,"[data-result-delete]").onclick=async()=>{
+        const kind=resultView,keep=state.results.filter(record=>!record.selected||resultKind(record)!==kind);
+        const count=state.results.length-keep.length;
+        if(!count)return notify("请在当前页选择要删除的生成记录",true);
+        state.results=keep;
+        if(!keep.some(record=>record.id===previewResultId))previewResultId="";
+        await save();renderResults();notify("已删除 "+count+" 条生成记录");
+    };
     $(root,"[data-result-folder]").onclick=async()=>{try{await jsonFetch(endpoint(state,"/results/open-folder"),{method:"POST"});notify("已打开输出目录");}catch(error){notify(`打开输出目录失败：${error.message}`,true);}};
     $(root,"[data-result-merge]").onclick=async()=>{
         const mergeButton=$(root,"[data-result-merge]");
